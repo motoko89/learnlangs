@@ -203,15 +203,17 @@ def run_pipeline(
                 speaker_split = min_speakers > 1
                 print(f"  → diarization: {min_speakers}-{max_speakers} speaker(s)")
                 timestamp = int(time.time())
-                uploaded: list[tuple[str, int, object]] = []  # (uri, offset_ms, blob)
-                for chunk_path, offset_ms, _end_ms in flac_chunks:
+                uploaded: list[tuple[str, int, int, object]] = []  # (uri, offset_ms, end_ms, blob)
+                for chunk_path, offset_ms, end_ms in flac_chunks:
                     blob_name = f"stt-staging/{stem}-{timestamp}-{chunk_path.stem}.flac"
                     print(f"  → upload to gs://{gcs_bucket}/{blob_name} (+{offset_ms}ms)")
                     gcs_uri, blob = upload_to_gcs(chunk_path, gcs_bucket, blob_name)
-                    uploaded.append((gcs_uri, offset_ms, blob))
+                    uploaded.append((gcs_uri, offset_ms, end_ms, blob))
                 try:
+                    # Raises if a piece still fails after retries, so nothing
+                    # below caches a transcript with a hole in it.
                     raw_words = transcribe(
-                        [(u, o) for u, o, _ in uploaded],
+                        [(u, o, e) for u, o, e, _ in uploaded],
                         project_id,
                         cfg.chirp_location,
                         cfg.chirp_model,
@@ -220,7 +222,7 @@ def run_pipeline(
                         max_speakers,
                     )
                 finally:
-                    for _, _, blob in uploaded:
+                    for *_, blob in uploaded:
                         try:
                             blob.delete()
                         except Exception as e:

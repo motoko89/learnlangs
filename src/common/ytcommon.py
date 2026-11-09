@@ -245,7 +245,7 @@ def _duration_to_ms(d) -> int:
 
 
 def transcribe(
-    files: list[tuple[str, int]],
+    files: list[tuple[str, int, int]],
     project_id: str,
     location: str,
     model: str,
@@ -253,8 +253,12 @@ def transcribe(
     min_speaker_count: int,
     max_speaker_count: int,
 ) -> list[WordRec]:
-    """Chirp BatchRecognize across N files. files = [(gcs_uri, offset_ms), ...].
-    Returns a flat list of word records, timestamps already offset and sorted."""
+    """Chirp BatchRecognize across N files. files = [(gcs_uri, start_ms, end_ms), ...].
+    Returns a flat list of word records, timestamps already offset and sorted.
+
+    Each piece that errors or returns no words is retried; if it still fails,
+    raises RuntimeError so the caller never caches a transcript with a hole.
+    Only a final piece shorter than a minute may come back empty."""
     from google.api_core.client_options import ClientOptions
     from google.api_core import exceptions as gexc
     from google.cloud.speech_v2 import SpeechClient
@@ -288,6 +292,8 @@ def transcribe(
     # every call — handle the transient 429s instead of crashing.
     POLL_INTERVAL_S = 15
     POLL_TIMEOUT_S = 3600
+    PIECE_RETRIES = 3              # whole-piece retries on a file error or empty result
+    EMPTY_TAIL_OK_MS = 60 * 1000   # final piece shorter than this may come back empty
     transient = (
         gexc.ResourceExhausted, gexc.ServiceUnavailable,
         gexc.DeadlineExceeded, gexc.Aborted,
@@ -308,7 +314,8 @@ def transcribe(
             )
             if lro.done:
                 if lro.error.code:
-                    raise RuntimeError(
+                    # Retried with the rest of the piece by the caller.
+                    raise TransientError(
                         f"BatchRecognize failed: code={lro.error.code} {lro.error.message}"
                     )
                 return cloud_speech.BatchRecognizeResponse.deserialize(lro.response.value)
@@ -318,7 +325,8 @@ def transcribe(
                 )
 
     words: list[WordRec] = []
-    for i, (uri, offset) in enumerate(files, 1):
+    for i, (uri, offset, end_ms) in enumerate(files, 1):
+        tag = f"[{i}/{len(files)}]"
         request = cloud_speech.BatchRecognizeRequest(
             recognizer=recognizer,
             config=config,
@@ -327,39 +335,71 @@ def transcribe(
                 inline_response_config=cloud_speech.InlineOutputConfig(),
             ),
         )
-        print(f"  → [{i}/{len(files)}] STT v2 ({model}) BatchRecognize submitted (+{offset}ms); waiting...")
-        operation = with_retries(
-            f"BatchRecognize submit [{i}/{len(files)}]",
-            lambda: client.batch_recognize(request=request, retry=None),
-            retry_on=transient,
-        )
-        response = _await_batch(operation.operation.name)
+        # Only a short final piece may legitimately hold no speech (an outro of
+        # music or silence). Every other piece is at least --chunk-minutes long,
+        # so an empty result there means Chirp dropped real speech.
+        allow_empty = i == len(files) and end_ms - offset < EMPTY_TAIL_OK_MS
 
-        for resp_uri, file_result in response.results.items():
-            err = getattr(file_result, "error", None)
-            if err and getattr(err, "code", 0):
-                print(f"  ! file error for {resp_uri}: code={err.code} message={err.message}", file=sys.stderr)
-                continue
-            results = list(file_result.transcript.results) if file_result.transcript else []
-            print(f"  · {resp_uri}: {len(results)} transcript result(s)")
-            for ri, result in enumerate(results):
-                if not result.alternatives:
-                    print(f"    [{ri}] no alternatives", file=sys.stderr)
-                    continue
-                alt = result.alternatives[0]
-                if ri == 0:
-                    preview = (alt.transcript or "")[:80].replace("\n", " ")
-                    speakers = {w.speaker_label for w in alt.words if w.speaker_label}
-                    print(f"    [{ri}] words={len(alt.words)} speakers={sorted(speakers)} transcript[:80]={preview!r}")
-                for wi in alt.words:
-                    if not wi.word:
+        def _recognize_piece() -> list[WordRec]:
+            print(f"  → {tag} STT v2 ({model}) BatchRecognize submitted (+{offset}ms); waiting...")
+            operation = with_retries(
+                f"BatchRecognize submit {tag}",
+                lambda: client.batch_recognize(request=request, retry=None),
+                retry_on=transient,
+            )
+            response = _await_batch(operation.operation.name)
+
+            piece_words: list[WordRec] = []
+            for resp_uri, file_result in response.results.items():
+                err = getattr(file_result, "error", None)
+                if err and getattr(err, "code", 0):
+                    raise TransientError(
+                        f"file error for {resp_uri}: code={err.code} message={err.message}"
+                    )
+                results = list(file_result.transcript.results) if file_result.transcript else []
+                print(f"  · {resp_uri}: {len(results)} transcript result(s)")
+                for ri, result in enumerate(results):
+                    if not result.alternatives:
+                        print(f"    [{ri}] no alternatives", file=sys.stderr)
                         continue
-                    words.append(WordRec(
-                        word=wi.word,
-                        start_ms=_duration_to_ms(wi.start_offset) + offset,
-                        end_ms=_duration_to_ms(wi.end_offset) + offset,
-                        speaker=wi.speaker_label or None,
-                    ))
+                    alt = result.alternatives[0]
+                    if ri == 0:
+                        preview = (alt.transcript or "")[:80].replace("\n", " ")
+                        speakers = {w.speaker_label for w in alt.words if w.speaker_label}
+                        print(f"    [{ri}] words={len(alt.words)} speakers={sorted(speakers)} transcript[:80]={preview!r}")
+                    for wi in alt.words:
+                        if not wi.word:
+                            continue
+                        piece_words.append(WordRec(
+                            word=wi.word,
+                            start_ms=_duration_to_ms(wi.start_offset) + offset,
+                            end_ms=_duration_to_ms(wi.end_offset) + offset,
+                            speaker=wi.speaker_label or None,
+                        ))
+            if not piece_words and not allow_empty:
+                raise TransientError(f"no words returned for {uri}")
+            return piece_words
+
+        # A piece that errors or comes back empty is retried; if it still fails,
+        # stop the run. Carrying on would cache a transcript with a hole in it,
+        # and the chunk built from that piece would silently vanish from the
+        # final MP3 (re-runs reuse the cache, so the hole would never heal).
+        try:
+            piece_words = with_retries(
+                f"BatchRecognize {tag}", _recognize_piece, max_retries=PIECE_RETRIES,
+            )
+        except TransientError as e:
+            raise RuntimeError(
+                f"STT failed for piece {tag} ({offset}-{end_ms}ms) after {PIECE_RETRIES} "
+                f"retries: {e}. Stopping so an incomplete transcript isn't cached; re-run to try again."
+            ) from e
+        if not piece_words:
+            print(
+                f"  (warning: no words in the final {(end_ms - offset) / 1000:.1f}s piece — "
+                f"likely outro music/silence; continuing)",
+                file=sys.stderr,
+            )
+        words.extend(piece_words)
     words.sort(key=lambda w: w.start_ms)
     return words
 
