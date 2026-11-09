@@ -38,6 +38,7 @@ from .ytcommon import (
     build_vocab_ssml_by_sentence,
     chunk_sentences,
     chunk_sentences_by_boundaries,
+    concat_mp3s,
     download_youtube,
     ensure_dirs,
     extract_vocab,
@@ -364,7 +365,7 @@ def run_pipeline(
 
     total_chunks = len(chunks)
 
-    def _build_one_chunk(c: Chunk) -> tuple[int, AudioSegment]:
+    def _build_one_chunk(c: Chunk) -> tuple[int, Path, int]:
         announcement = render_tts(
             ssml_part_announcement(c.idx, total_chunks, cfg),
             tts_cache, az_key, az_region,
@@ -384,33 +385,34 @@ def run_pipeline(
         chunk_audio = announcement + chunk_body
         chunk_path = chunks_cache / f"chunk_{c.idx:02d}.mp3"
         chunk_audio.export(str(chunk_path), format="mp3", bitrate="192k")
-        return c.idx, chunk_audio
+        # Return the file, not the audio: holding every chunk's raw PCM until
+        # the end costs ~0.7 GB of RAM per hour of output.
+        return c.idx, chunk_path, len(chunk_audio)
 
     workers = max(1, min(args.workers, total_chunks))
     print(f"  → building {total_chunks} chunk(s) with {workers} worker(s)")
-    built: dict[int, AudioSegment] = {}
+    built: dict[int, tuple[Path, int]] = {}
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(_build_one_chunk, c) for c in chunks]
         for n, future in enumerate(as_completed(futures), 1):
-            idx, chunk_audio = future.result()
-            built[idx] = chunk_audio
-            print(f"  → chunk_{idx:02d}.mp3 ({len(chunk_audio) / 1000:.1f}s) [{n}/{total_chunks}]")
+            idx, chunk_path, chunk_ms = future.result()
+            built[idx] = (chunk_path, chunk_ms)
+            print(f"  → {chunk_path.name} ({chunk_ms / 1000:.1f}s) [{n}/{total_chunks}]")
 
-    final = AudioSegment.silent(duration=0)
-    for i, c in enumerate(chunks):
-        final += built[c.idx]
-        if i != len(chunks) - 1:
-            final += AudioSegment.silent(duration=INTER_CHUNK_BREAK_MS)
-
+    # Join the chunk MP3s already on disk (stream copy) rather than re-exporting
+    # the whole episode through pydub, whose temp WAV alone is ~0.7 GB per hour.
     final_path = outputs_dir / f"{stem}.mp3"
-    final.export(
-        str(final_path),
-        format="mp3",
+    concat_mp3s(
+        [built[c.idx][0] for c in chunks],
+        final_path,
+        gap_ms=INTER_CHUNK_BREAK_MS,
         bitrate="192k",
         tags={
             "title": stem,
             "artist": "LearnLangs Youtube Converter",
             "album": cfg.album,
         },
+        work_dir=chunks_cache,
     )
-    print(f"\nDone! {len(final) / 1000:.1f}s → {final_path}")
+    total_ms = sum(ms for _, ms in built.values()) + INTER_CHUNK_BREAK_MS * (len(chunks) - 1)
+    print(f"\nDone! {total_ms / 1000:.1f}s → {final_path}")

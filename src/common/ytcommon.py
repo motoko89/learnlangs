@@ -287,10 +287,17 @@ def transcribe(
     # initial backoff) — that is what 429s and aborts a run. Poll manually
     # through the v2 client's own get_operation (it carries the routing header
     # x-goog-request-params: name=projects/.../locations/<region>/operations/...,
-    # so it is billed to the v2 quota) at a fixed, gentle interval, and let
-    # :func:`with_retries` — not api_core's jittered chain, hence retry=None on
-    # every call — handle the transient 429s instead of crashing.
+    # so it is billed to the v2 quota) at a gentle interval, with retry=None so
+    # api_core's jittered chain never runs.
+    #
+    # Even so, the project's operations quota 429s polls sent only 15s apart.
+    # A failed poll tells us nothing about the job, which keeps running on the
+    # server, so it must never abort the run (with_retries used to give up after
+    # five 429s in a row and crash the run). Instead, each failed poll doubles
+    # the interval up to POLL_MAX_INTERVAL_S, each successful poll halves it back
+    # toward POLL_INTERVAL_S, and only POLL_TIMEOUT_S ends the wait.
     POLL_INTERVAL_S = 15
+    POLL_MAX_INTERVAL_S = 120
     POLL_TIMEOUT_S = 3600
     PIECE_RETRIES = 3              # whole-piece retries on a file error or empty result
     EMPTY_TAIL_OK_MS = 60 * 1000   # final piece shorter than this may come back empty
@@ -299,19 +306,33 @@ def transcribe(
         gexc.DeadlineExceeded, gexc.Aborted,
     )
 
-    def _await_batch(op_name: str):
+    def _await_batch(op_name: str, tag: str):
         """Poll a BatchRecognize LRO through the v2 service until done and return
-        its BatchRecognizeResponse. GetOperation calls here bill the v2 quota."""
+        its BatchRecognizeResponse. GetOperation calls here bill the v2 quota.
+        A transient poll failure only stretches the interval; see above."""
         deadline = time.monotonic() + POLL_TIMEOUT_S
+        interval = POLL_INTERVAL_S
         while True:
             # Sleep first: a batch that was submitted moments ago cannot be done
             # yet, so an immediate GetOperation only spends operations quota.
-            time.sleep(POLL_INTERVAL_S)
-            lro = with_retries(
-                "GetOperation poll",
-                lambda: client.get_operation(request={"name": op_name}, retry=None),
-                retry_on=transient,
-            )
+            time.sleep(interval)
+            try:
+                lro = client.get_operation(request={"name": op_name}, retry=None)
+            except transient as e:
+                interval = min(interval * 2, POLL_MAX_INTERVAL_S)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"BatchRecognize operation status unavailable for {POLL_TIMEOUT_S}s "
+                        f"(last poll error: {type(e).__name__}: {e}): {op_name}"
+                    ) from e
+                now = time.strftime("%Y-%m-%d %H:%M:%S")
+                print(
+                    f"  · [{now}] GetOperation poll {tag}: transient {type(e).__name__} ({e}); "
+                    f"job still running server-side, next poll in {interval:.0f}s...",
+                    file=sys.stderr,
+                )
+                continue
+            interval = max(POLL_INTERVAL_S, interval // 2)
             if lro.done:
                 if lro.error.code:
                     # Retried with the rest of the piece by the caller.
@@ -347,7 +368,7 @@ def transcribe(
                 lambda: client.batch_recognize(request=request, retry=None),
                 retry_on=transient,
             )
-            response = _await_batch(operation.operation.name)
+            response = _await_batch(operation.operation.name, tag)
 
             piece_words: list[WordRec] = []
             for resp_uri, file_result in response.results.items():
@@ -1257,3 +1278,95 @@ def assemble_chunk(
     out += pad + replay_announcement + pad
     out += original_slice
     return out
+
+
+# ─── Final episode MP3 ────────────────────────────────────────────────────────
+
+def _run_ffmpeg_tool(cmd: list[str]) -> str:
+    """Run ffmpeg/ffprobe; on failure raise with its stderr, not just the exit code."""
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{Path(cmd[0]).name} failed (exit {proc.returncode}): {proc.stderr.strip()[-2000:]}"
+        )
+    return proc.stdout
+
+
+def _probe_rate_channels(path: Path) -> tuple[int, int]:
+    from pydub.utils import get_prober_name
+
+    out = _run_ffmpeg_tool([
+        get_prober_name(), "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=sample_rate,channels", "-of", "json", str(path),
+    ])
+    stream = json.loads(out)["streams"][0]
+    return int(stream["sample_rate"]), int(stream["channels"])
+
+
+def concat_mp3s(
+    parts: list[Path],
+    out_path: Path,
+    *,
+    gap_ms: int,
+    bitrate: str,
+    tags: dict[str, str],
+    work_dir: Path,
+) -> None:
+    """Join already-encoded MP3 ``parts`` into ``out_path``, with ``gap_ms`` of
+    silence between consecutive parts, using ffmpeg's concat demuxer with
+    stream copy.
+
+    Summing the parts into one AudioSegment and exporting it would make pydub
+    hold the whole episode in RAM and write it to a temp WAV before encoding
+    (~0.7 GB per hour at 48 kHz stereo), which runs a long episode out of
+    disk. Stream copy needs only the final file's size and skips a second
+    lossy encode. Stream copy needs every part in one format: a part whose
+    sample rate or channel count differs from the first part's is re-encoded
+    first (each part on its own, so the temp files stay small). The result is
+    written beside ``out_path`` and renamed into place only once it is
+    complete, so a failure never leaves a truncated MP3 that looks finished."""
+    from pydub.utils import get_encoder_name
+
+    ffmpeg = get_encoder_name()
+    rate, channels = _probe_rate_channels(parts[0])
+
+    sequence: list[Path] = []
+    gap_path: Path | None = None
+    if gap_ms > 0 and len(parts) > 1:
+        gap_path = work_dir / "_concat_gap.mp3"
+        (AudioSegment.silent(duration=gap_ms, frame_rate=rate)
+         .set_channels(channels)
+         .export(str(gap_path), format="mp3", bitrate=bitrate))
+    for i, part in enumerate(parts):
+        if i and _probe_rate_channels(part) != (rate, channels):
+            fixed = work_dir / f"_concat_norm_{i:03d}.mp3"
+            _run_ffmpeg_tool([
+                ffmpeg, "-y", "-v", "error", "-i", str(part),
+                "-ar", str(rate), "-ac", str(channels), "-b:a", bitrate, str(fixed),
+            ])
+            part = fixed
+        if sequence and gap_path:
+            sequence.append(gap_path)
+        sequence.append(part)
+
+    # concat-demuxer list syntax: single-quoted paths, a literal ' written as '\''.
+    list_path = work_dir / "_concat_list.txt"
+    list_path.write_text(
+        "".join(
+            "file '" + str(p.resolve()).replace("'", "'\\''") + "'\n" for p in sequence
+        ),
+        encoding="utf-8",
+    )
+    tmp_path = out_path.with_name(out_path.name + ".partial")
+    cmd = [
+        ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(list_path),
+        "-map", "0:a", "-c", "copy", "-id3v2_version", "4",
+    ]
+    for key, value in tags.items():
+        cmd += ["-metadata", f"{key}={value}"]
+    cmd += ["-f", "mp3", str(tmp_path)]
+    try:
+        _run_ffmpeg_tool(cmd)
+        os.replace(tmp_path, out_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
