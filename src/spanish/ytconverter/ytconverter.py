@@ -56,6 +56,7 @@ Dependencies:
   pip install -r requirements.txt
   brew install ffmpeg   # pydub MP3 decode; also used by yt-dlp
   python3 ytconverter.py
+  python3 ytconverter.py  --min-speakers 2 --chunk-minutes 4 --max-speakers 5 --workers 4 --vocab-number 30
 """
 
 from __future__ import annotations
