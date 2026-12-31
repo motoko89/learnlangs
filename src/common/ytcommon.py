@@ -165,10 +165,17 @@ def ytdlp_download(url: str, inputs_dir: Path, title: str | None = None) -> Path
         url,
     ]
     print(f"  → yt-dlp: {url}")
-    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    # YouTube intermittently answers 403; a fresh run gets a new media URL. stderr
+    # is not captured, so yt-dlp's own error message reaches the terminal.
+    result = with_retries(
+        "yt-dlp",
+        lambda: subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True),
+        retry_on=(subprocess.CalledProcessError,),
+        base_s=5,
+    )
     paths = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     if not paths:
-        raise RuntimeError(f"yt-dlp did not report an output filepath. stderr:\n{result.stderr}")
+        raise RuntimeError("yt-dlp did not report an output filepath (see its output above)")
     return Path(paths[-1]).resolve()
 
 
