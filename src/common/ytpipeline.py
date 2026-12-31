@@ -38,6 +38,7 @@ from .ytcommon import (
     build_vocab_ssml_by_sentence,
     chunk_sentences,
     chunk_sentences_by_boundaries,
+    clamp_sentence_ends,
     concat_mp3s,
     download_youtube,
     ensure_dirs,
@@ -104,6 +105,10 @@ def run_pipeline(
                         help="Don't filter out already-known vocab this run (still records what it finds)")
     parser.add_argument("--no-record-vocab", action="store_true",
                         help="Don't add this episode's vocab to the known-vocab store")
+    parser.add_argument("--all-sentences", action="store_true",
+                        help="Also play every sentence that has no vocab: original audio, English "
+                             "translation, original audio again. Roughly doubles the output length "
+                             "(default: only sentences with vocab are played)")
     args = parser.parse_args()
 
     cwd = Path.cwd()
@@ -288,14 +293,14 @@ def run_pipeline(
             json.dumps(vocab, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         print(f"  → {len(vocab)} vocab items → {vocab_json_path.name}")
-        if not vocab and known_keys and not args.no_known_vocab:
+        if not vocab and known_keys and not args.no_known_vocab and not args.all_sentences:
             print(
                 "Every candidate was already in the known-vocab store; nothing new to study.\n"
                 "Re-run with --no-known-vocab to force, or --vocab-rounds 3 to dig deeper.",
                 file=sys.stderr,
             )
             sys.exit(0)
-    if not vocab:
+    if not vocab and not args.all_sentences:
         print("OpenAI returned no vocab items; nothing to synthesize. Exiting.")
         sys.exit(0)
 
@@ -322,6 +327,8 @@ def run_pipeline(
     print("\n[4/6] translate sentences")
     vocab_by_sentence = build_vocab_ssml_by_sentence(vocab, sentences, cfg)
     print(f"  → {len(vocab_by_sentence)} sentences contain ≥1 vocab item")
+    if args.all_sentences:
+        print(f"  → also playing the other {len(sentences) - len(vocab_by_sentence)} (--all-sentences)")
     all_sentence_texts = list({s.text for s in sentences})
     print(f"  → translating {len(all_sentence_texts)} sentence(s)")
     try:
@@ -336,6 +343,10 @@ def run_pipeline(
     print("\n[5/6] chunk audio")
     print(f"  → loading {mp3_path.name}")
     original_audio = AudioSegment.from_mp3(str(mp3_path))
+    if args.all_sentences:
+        # The default skips the stray fragments this repairs (no vocab in them);
+        # played as they are, each would repeat minutes of audio, twice.
+        clamp_sentence_ends(sentences, len(original_audio))
     if boundaries:
         chunks = chunk_sentences_by_boundaries(sentences, boundaries)
         print(f"  → {len(chunks)} chunks (reused from silence-aware split)")
@@ -381,6 +392,7 @@ def run_pipeline(
             az_key=az_key,
             az_region=az_region,
             cfg=cfg,
+            all_sentences=args.all_sentences,
         )
         chunk_audio = announcement + chunk_body
         chunk_path = chunks_cache / f"chunk_{c.idx:02d}.mp3"

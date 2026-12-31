@@ -21,6 +21,8 @@ End-to-end pipeline:
   7. For each sentence containing ≥1 vocab item, render an Azure TTS explanation
      clip = OpenAI's per-vocab SSML explanation(s) + original sentence slice +
      synthetic sentence TTS + English sentence translation, with 500 ms breaks.
+     Sentences without vocab are skipped unless --all-sentences is passed; it
+     plays them as original slice + English translation + original slice again.
   8. Assemble each chunk:
        original_chunk + 1s + part1 + expl1 + 1s + part2 + expl2 + 1s + … + tail
      and concatenate all chunks (2s between chunks) into outputs/<stem>.mp3.

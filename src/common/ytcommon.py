@@ -652,6 +652,19 @@ def build_sentences(
     return out
 
 
+def clamp_sentence_ends(sentences: list[Sentence], audio_ms: int) -> None:
+    """Cap each sentence, in place, at the start of the next one (the last one
+    at the end of the audio); one that ends before it starts gets the same end.
+
+    Chirp now and then gives a word a garbage end offset, hours late or before
+    its own start, so a stray one-character "sentence" can claim minutes of
+    audio that belong to the sentences after it."""
+    for s, nxt in zip(sentences, sentences[1:] + [None]):
+        limit = nxt.start_ms if nxt else audio_ms
+        if not s.start_ms < s.end_ms <= limit:
+            s.end_ms = limit
+
+
 def sentences_to_jsonable(sentences: list[Sentence]) -> list[dict]:
     return [
         {
@@ -1210,7 +1223,28 @@ def ssml_part_announcement(part_num: int, total_parts: int, cfg: LangConfig) -> 
     return _wrap_ssml(body, cfg.xml_lang)
 
 
-# ─── Per-sentence explanation clip ────────────────────────────────────────────
+# ─── Per-sentence clips ───────────────────────────────────────────────────────
+
+def build_sentence_playback(
+    sentence: Sentence,
+    sentence_translation: str,
+    original_audio: AudioSegment,
+    tts_cache: Path,
+    az_key: str,
+    az_region: str,
+    cfg: LangConfig,
+) -> AudioSegment:
+    """original_slice + EN sentence translation + original_slice, with 2 s
+    breaks. This closes every explanation clip, and with --all-sentences it is
+    the whole clip for a sentence without any vocab cue."""
+    gap = AudioSegment.silent(duration=INTER_CHUNK_BREAK_MS)
+    original_slice = original_audio[sentence.start_ms : sentence.end_ms]
+    translation = render_tts(
+        ssml_en_sentence(sentence_translation, cfg),
+        tts_cache, az_key, az_region,
+    )
+    return original_slice + gap + translation + gap + original_slice
+
 
 def build_explanation_clip(
     sentence: Sentence,
@@ -1224,22 +1258,19 @@ def build_explanation_clip(
 ) -> AudioSegment:
     """Per-sentence clip for sentences containing ≥1 vocab cue:
     per-vocab SSML (the word in the foreign voice, then its explanation) +
-    original_slice + EN sentence translation + original_slice, with 2 s
-    breaks. Each entry of vocab_ssml_in_order is a full Azure SSML document
-    rendered directly; cues arrive as word/explanation pairs from
-    :func:`build_vocab_ssml_by_sentence`."""
+    :func:`build_sentence_playback`, with 2 s breaks. Each entry of
+    vocab_ssml_in_order is a full Azure SSML document rendered directly; cues
+    arrive as word/explanation pairs from :func:`build_vocab_ssml_by_sentence`."""
     gap = AudioSegment.silent(duration=INTER_CHUNK_BREAK_MS)
     clip_a = AudioSegment.silent(duration=0)
     for i, ssml in enumerate(s for s in vocab_ssml_in_order if s):
         if i:
             clip_a += gap
         clip_a += render_tts(ssml, tts_cache, az_key, az_region)
-    original_slice = original_audio[sentence.start_ms : sentence.end_ms]
-    clip_b = render_tts(
-        ssml_en_sentence(sentence_translation, cfg),
-        tts_cache, az_key, az_region,
+    clip_b = build_sentence_playback(
+        sentence, sentence_translation, original_audio, tts_cache, az_key, az_region, cfg,
     )
-    return clip_a + gap + original_slice + gap + clip_b + gap + original_slice
+    return clip_a + gap + clip_b
 
 
 # ─── Chunk assembly ───────────────────────────────────────────────────────────
@@ -1255,11 +1286,13 @@ def assemble_chunk(
     az_key: str,
     az_region: str,
     cfg: LangConfig,
+    all_sentences: bool = False,
 ) -> AudioSegment:
     """Build: original_chunk + 1s + 600ms + announcement + 600ms +
-    per-sentence playbacks (explanation clip for new-vocab sentences only;
-    sentences without any vocab cue are skipped) — pauses after every
-    played sentence — then a "Playback part X of Y" announcement and a
+    per-sentence playbacks (explanation clip for new-vocab sentences;
+    sentences without any vocab cue are skipped, unless `all_sentences` is
+    set, which gives them a :func:`build_sentence_playback`) — pauses after
+    every played sentence — then a "Playback part X of Y" announcement and a
     replay of the original chunk."""
     original_slice = original_audio[chunk.start_ms : chunk.end_ms]
     out = original_slice
@@ -1274,8 +1307,16 @@ def assemble_chunk(
     for s in chunk.sentences:
         idx = sentence_index[id(s)]
         if idx in explanations_by_sentence:
-            out += explanations_by_sentence[idx]
-            out += AudioSegment.silent(duration=INTER_PART_BREAK_MS)
+            clip = explanations_by_sentence[idx]
+        elif all_sentences:
+            clip = build_sentence_playback(
+                s, sentence_translations.get(s.text, ""), original_audio,
+                tts_cache, az_key, az_region, cfg,
+            )
+        else:
+            continue
+        out += clip
+        out += AudioSegment.silent(duration=INTER_PART_BREAK_MS)
 
     # After the explanations, announce and replay the whole original chunk.
     replay_announcement = render_tts(
